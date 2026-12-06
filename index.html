@@ -1070,6 +1070,15 @@ nav.main a[aria-current="page"] .chat-tab-badge{
 }
 
 </style>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script>
+  const SUPABASE_URL = 'https://aqeqioeveifybnhnoahd.supabase.co';
+  const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable__sSwOP10pndoDKpphzFoog_VIB_bWWN';
+  const sb = window.supabase ? window.supabase.createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY) : null;
+  if (sb) {
+    console.log('[NekRate] Supabase client initialized:', SUPABASE_URL);
+  }
+</script>
 </head>
 <body>
 
@@ -1090,6 +1099,7 @@ nav.main a[aria-current="page"] .chat-tab-badge{
         <a href="#top" data-v="top">Топ треков</a>
         <a href="#fav" data-v="fav">Избранное</a>
         <a href="#chat" data-v="chat">Чат<span class="chat-tab-badge" id="chatRepliesBadge" hidden>0</span></a>
+        <a href="#donate" data-v="donate">Пожертвования</a>
 
         <a href="#admin" data-v="admin" class="admin-only" hidden>Для админа<span class="admin-tab-badge" id="adminQuestionsBadge" hidden>0</span></a>
 
@@ -1411,8 +1421,8 @@ nav.main a[aria-current="page"] .chat-tab-badge{
         <label for="authNickname">Никнейм (отображается в чате)</label>
         <input id="authNickname" minlength="2" maxlength="24" placeholder="Например: Nekker">
       </div>
-      <label for="authUsername">Логин</label>
-      <input id="authUsername" autocomplete="username" minlength="3" maxlength="24" required placeholder="Ваш логин для входа">
+      <label for="authUsername">Email или логин</label>
+      <input id="authUsername" type="text" autocomplete="username" minlength="3" maxlength="120" required placeholder="name@example.com">
       <label for="authPassword">Пароль</label>
       <div class="pass-wrap">
         <input id="authPassword" type="password" autocomplete="current-password" minlength="6" required placeholder="Не менее 6 символов">
@@ -5852,6 +5862,400 @@ nav.main a[aria-current="page"] .chat-tab-badge{
   };
 
   /* ---------- Старт ---------- */
+
+  /* =========================================================================
+     SUPABASE INTEGRATION (Auth, Profiles, Realtime Chat, Admin Badge/Border)
+     ========================================================================= */
+  var sbAuthUser = null;
+  var sbProfilesById = {};
+  var sbChatSubscription = null;
+
+  function isCurrentSbAdmin(){
+    if(!sbAuthUser || !sbAuthUser.id) return false;
+    var p = sbProfilesById[sbAuthUser.id];
+    return !!(p && p.is_admin === true);
+  }
+
+  function getCurrentSbNickname(){
+    if(!sbAuthUser) return '';
+    var p = sbProfilesById[sbAuthUser.id];
+    if(p && p.username) return p.username;
+    if(sbAuthUser.user_metadata && sbAuthUser.user_metadata.username) return sbAuthUser.user_metadata.username;
+    if(sbAuthUser.email) return sbAuthUser.email.split('@')[0];
+    return 'Пользователь';
+  }
+
+  async function refreshSbProfiles(){
+    if(!sb) return;
+    try{
+      var res = await sb.from('profiles').select('id, username, is_admin, created_at');
+      if(!res.error && Array.isArray(res.data)){
+        var nextMap = {};
+        res.data.forEach(function(row){
+          nextMap[row.id] = row;
+          var key = (row.username || row.id || '').toLowerCase();
+          if(!users[key]){
+            users[key] = {
+              id: row.id,
+              login: row.username || row.id,
+              nickname: row.username || row.id,
+              name: row.username || row.id,
+              isAdmin: !!row.is_admin,
+              createdAt: row.created_at ? Date.parse(row.created_at) : Date.now()
+            };
+          } else {
+            users[key].id = row.id;
+            users[key].nickname = row.username || users[key].nickname;
+            users[key].name = users[key].nickname;
+            users[key].isAdmin = !!row.is_admin;
+          }
+        });
+        sbProfilesById = nextMap;
+        saveUsers();
+      }
+    }catch(err){
+      console.warn('[NekRate] refreshSbProfiles error:', err);
+    }
+  }
+
+  function mapSbMessageToUi(row){
+    var prof = sbProfilesById[row.user_id] || null;
+    var authorNick = (prof && prof.username)
+      ? prof.username
+      : (row.nickname || ('user_' + String(row.user_id || '').slice(0, 8)));
+    var adminFlag = prof ? !!prof.is_admin : !!row.is_admin;
+    return {
+      id: String(row.id),
+      userId: row.user_id,
+      authorKey: String(row.user_id || authorNick).toLowerCase(),
+      login: authorNick,
+      author: authorNick,
+      isAdmin: adminFlag,
+      text: row.content || '',
+      ts: row.created_at ? Date.parse(row.created_at) : Date.now()
+    };
+  }
+
+  async function loadSbChatHistory(){
+    if(!sb) return;
+    try{
+      await refreshSbProfiles();
+      var res = await sb
+        .from('messages')
+        .select('id, user_id, content, created_at')
+        .order('created_at', { ascending: true })
+        .limit(200);
+      if(!res.error && Array.isArray(res.data)){
+        chatMessages = res.data.map(mapSbMessageToUi);
+        saveChat();
+        renderChat();
+        updateChatRepliesBadge();
+      }
+    }catch(err){
+      console.warn('[NekRate] loadSbChatHistory error:', err);
+    }
+  }
+
+  function subscribeSbRealtimeChat(){
+    if(!sb) return;
+    if(sbChatSubscription){
+      try{ sb.removeChannel(sbChatSubscription); }catch(e){}
+      sbChatSubscription = null;
+    }
+    sbChatSubscription = sb
+      .channel('nekrate-messages-realtime')
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'messages' },
+        async function(payload){
+          if(!payload || !payload.new) return;
+          if(!sbProfilesById[payload.new.user_id]){
+            await refreshSbProfiles();
+          }
+          var uiMsg = mapSbMessageToUi(payload.new);
+          var exists = chatMessages.some(function(m){ return String(m.id) === String(uiMsg.id); });
+          if(!exists){
+            chatMessages.push(uiMsg);
+            saveChat();
+            renderChat();
+            updateChatRepliesBadge();
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: 'DELETE', schema: 'public', table: 'messages' },
+        function(payload){
+          if(!payload || !payload.old) return;
+          var delId = String(payload.old.id);
+          chatMessages = chatMessages.filter(function(m){ return String(m.id) !== delId; });
+          saveChat();
+          renderChat();
+        }
+      )
+      .subscribe();
+  }
+
+  function applySbSessionState(session){
+    sbAuthUser = (session && session.user) ? session.user : null;
+    if(sbAuthUser){
+      var nick = getCurrentSbNickname();
+      var key = (nick || sbAuthUser.id).toLowerCase();
+      currentUser = key;
+      localStorage.setItem('ns_current_user', key);
+      if(!users[key]){
+        users[key] = {
+          id: sbAuthUser.id,
+          login: sbAuthUser.email || nick,
+          nickname: nick,
+          name: nick,
+          isAdmin: isCurrentSbAdmin(),
+          createdAt: Date.now()
+        };
+      } else {
+        users[key].id = sbAuthUser.id;
+        users[key].nickname = nick;
+        users[key].name = nick;
+        users[key].isAdmin = isCurrentSbAdmin();
+      }
+      saveUsers();
+    } else {
+      sbAuthUser = null;
+    }
+    updateSbAuthControls();
+  }
+
+  function updateSbAuthControls(){
+    var logged = !!sbAuthUser;
+    var nick = logged ? getCurrentSbNickname() : '';
+    var adminNow = logged && isCurrentSbAdmin();
+
+    document.querySelectorAll('.user-only').forEach(function(el){
+      el.hidden = !logged;
+    });
+
+    var chip = $('#userChip');
+    if(chip){
+      chip.hidden = !logged;
+      if(logged){
+        var profObj = sbProfilesById[sbAuthUser.id] || users[currentUser] || {};
+        chip.innerHTML = '';
+        chip.appendChild(makeAvatarNode(profObj, nick, ''));
+        var sp = document.createElement('span');
+        sp.textContent = nick;
+        chip.appendChild(sp);
+        if(adminNow){
+          var admTag = document.createElement('span');
+          admTag.className = 'chat-admin-tag';
+          admTag.textContent = 'АДМИН';
+          chip.appendChild(admTag);
+        }
+      }
+    }
+
+    var loginBtn = $('#userLoginBtn');
+    if(loginBtn){
+      loginBtn.hidden = logged;
+    }
+
+    // Add or update explicit logout button next to profile chip
+    var profileContainer = document.querySelector('.nav-profile');
+    if(profileContainer){
+      var logoutBtn = document.getElementById('sbLogoutBtn');
+      if(!logoutBtn){
+        logoutBtn = document.createElement('button');
+        logoutBtn.type = 'button';
+        logoutBtn.id = 'sbLogoutBtn';
+        logoutBtn.className = 'btn sm ghost';
+        logoutBtn.textContent = 'Выйти';
+        logoutBtn.addEventListener('click', async function(){
+          if(sb){
+            await sb.auth.signOut();
+          }
+          sbAuthUser = null;
+          currentUser = '';
+          localStorage.removeItem('ns_current_user');
+          updateSbAuthControls();
+          renderChat();
+          toast('Вы вышли из аккаунта');
+        });
+        profileContainer.appendChild(logoutBtn);
+      }
+      logoutBtn.hidden = !logged;
+    }
+
+    var chatForm = $('#chatForm');
+    var chatGuest = $('#chatGuest');
+    var chatMutedBox = $('#chatMutedBox');
+    if(chatForm && chatGuest && chatMutedBox){
+      if(!logged){
+        chatForm.hidden = true;
+        chatMutedBox.hidden = true;
+        chatGuest.hidden = false;
+      } else {
+        chatForm.hidden = false;
+        chatGuest.hidden = true;
+        chatMutedBox.hidden = true;
+      }
+    }
+
+    var adminBadge = $('#adminBadge');
+    if(adminBadge) adminBadge.hidden = !adminNow;
+  }
+
+  // Override auth form submission to use Supabase Auth + profiles table
+  var authFormEl = $('#authForm');
+  if(authFormEl && sb){
+    authFormEl.addEventListener('submit', async function(e){
+      e.preventDefault();
+      e.stopImmediatePropagation();
+
+      var inputVal = $('#authUsername').value.trim();
+      var passVal = $('#authPassword').value;
+      var nickVal = $('#authNickname').value.trim();
+      var errEl = $('#authError');
+      if(errEl) errEl.textContent = '';
+
+      if(!inputVal || inputVal.indexOf('@') < 1){
+        if(errEl) errEl.textContent = 'Введите корректный email (например, user@example.com).';
+        return;
+      }
+      if(passVal.length < 6){
+        if(errEl) errEl.textContent = 'Пароль должен содержать не менее 6 символов.';
+        return;
+      }
+
+      try{
+        if(authMode === 'register'){
+          var cleanNick = nickVal || inputVal.split('@')[0];
+          if(cleanNick.length < 2){
+            if(errEl) errEl.textContent = 'Никнейм должен содержать минимум 2 символа.';
+            return;
+          }
+          var signUpRes = await sb.auth.signUp({
+            email: inputVal,
+            password: passVal,
+            options: {
+              data: { username: cleanNick }
+            }
+          });
+          if(signUpRes.error){
+            if(errEl) errEl.textContent = signUpRes.error.message || 'Ошибка регистрации.';
+            return;
+          }
+          if(signUpRes.data && signUpRes.data.session){
+            applySbSessionState(signUpRes.data.session);
+            await loadSbChatHistory();
+          }
+          $('#authPassword').value = '';
+          $('#authNickname').value = '';
+          closeAuthModal();
+          toast('Регистрация прошла успешно! Никнейм: ' + cleanNick, 'success');
+        } else {
+          var signInRes = await sb.auth.signInWithPassword({
+            email: inputVal,
+            password: passVal
+          });
+          if(signInRes.error){
+            if(errEl) errEl.textContent = signInRes.error.message || 'Неверный email или пароль.';
+            return;
+          }
+          applySbSessionState(signInRes.data.session);
+          await loadSbChatHistory();
+          $('#authPassword').value = '';
+          closeAuthModal();
+          toast('Вы вошли в аккаунт как ' + getCurrentSbNickname(), 'success');
+        }
+      }catch(err){
+        if(errEl) errEl.textContent = (err && err.message) || 'Не удалось выполнить запрос к Supabase.';
+      }
+    }, true);
+  }
+
+  // Override chat form submission to write to public.messages in Supabase
+  var chatFormEl = $('#chatForm');
+  if(chatFormEl && sb){
+    chatFormEl.addEventListener('submit', async function(e){
+      e.preventDefault();
+      e.stopImmediatePropagation();
+
+      if(!sbAuthUser){
+        openAuthModal('login');
+        toast('Войдите в аккаунт, чтобы отправлять сообщения в чат');
+        return;
+      }
+      var inp = $('#chatInput');
+      var txt = (inp ? inp.value : '').trim();
+      if(!txt) return;
+
+      var insRes = await sb
+        .from('messages')
+        .insert({
+          user_id: sbAuthUser.id,
+          content: txt
+        })
+        .select('id, user_id, content, created_at')
+        .single();
+
+      if(insRes.error){
+        toast('Ошибка отправки сообщения: ' + insRes.error.message);
+        return;
+      }
+
+      if(inp) inp.value = '';
+      if(insRes.data){
+        await refreshSbProfiles();
+        var mapped = mapSbMessageToUi(insRes.data);
+        if(!chatMessages.some(function(m){ return String(m.id) === String(mapped.id); })){
+          chatMessages.push(mapped);
+          saveChat();
+          renderChat();
+        }
+      }
+    }, true);
+  }
+
+  // Ensure admin messages in chat always show red border + red "АДМИН" label
+  var origRenderChatFn = renderChat;
+  renderChat = function(){
+    origRenderChatFn();
+    updateSbAuthControls();
+    var box = $('#chatMessages');
+    if(!box) return;
+    box.querySelectorAll('.chat-msg').forEach(function(msgEl){
+      var msgId = msgEl.getAttribute('data-msg-id');
+      var mObj = chatMessages.filter(function(x){ return String(x.id) === String(msgId); })[0];
+      if(!mObj) return;
+      var prof = (mObj.userId && sbProfilesById[mObj.userId]) ? sbProfilesById[mObj.userId] : null;
+      var isAdm = prof ? !!prof.is_admin : !!mObj.isAdmin;
+      if(isAdm){
+        msgEl.classList.add('admin-msg');
+        msgEl.style.border = '2px solid var(--danger)';
+        var head = msgEl.querySelector('.chat-msg-head');
+        if(head && !head.querySelector('.sb-admin-pill')){
+          var badge = document.createElement('span');
+          badge.className = 'chat-admin-tag sb-admin-pill';
+          badge.textContent = 'АДМИН';
+          var timeEl = head.querySelector('.chat-time');
+          if(timeEl) head.insertBefore(badge, timeEl);
+          else head.appendChild(badge);
+        }
+      }
+    });
+  };
+
+  if(sb){
+    sb.auth.getSession().then(async function(sessRes){
+      applySbSessionState(sessRes && sessRes.data ? sessRes.data.session : null);
+      await loadSbChatHistory();
+      subscribeSbRealtimeChat();
+    });
+    sb.auth.onAuthStateChange(async function(_event, session){
+      applySbSessionState(session);
+      await loadSbChatHistory();
+    });
+  }
+
   $('#year').textContent = new Date().getFullYear();
   route();
   render();
